@@ -1,6 +1,6 @@
 //! Isolated production XVD verifier; no network, decryption or extraction.
 //!
-//! Requires rsa 0.9.10 with its `sha2` feature and the reviewed 539-byte public
+//! Requires rsa 0.10.0 and the reviewed 539-byte public
 //! blob in the sibling file standalone_xvd_key.rsa. Its SHA-256 is pinned here.
 //! Keep the input quarantined and immutable throughout verification AND later
 //! use. A Read+Seek interface cannot prevent another process changing the file.
@@ -9,7 +9,7 @@
 //! those excluded bytes. No parser may consume an excluded region afterward.
 
 use rsa::sha2::{Digest, Sha256};
-use rsa::{BigUint, Pss, RsaPublicKey};
+use rsa::{BoxedUint, PublicKey};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,7 +173,7 @@ impl AuthenticatedLayout {
     }
 }
 
-fn production_key(blob: &[u8]) -> Result<RsaPublicKey> {
+fn production_key(blob: &[u8]) -> Result<PublicKey> {
     require(
         blob.len() == 539 && hash(blob) == KEY_DIGEST,
         "untrusted_public_key",
@@ -191,8 +191,15 @@ fn production_key(blob: &[u8]) -> Result<RsaPublicKey> {
             && blob[27] & 0x80 != 0,
         "unsupported_public_key",
     )?;
-    RsaPublicKey::new(BigUint::from_bytes_be(&blob[27..]), BigUint::from(65537u32))
+    let modulus = BoxedUint::from_be_slice(&blob[27..], 4096)
+        .map_err(|_| Rejected("unsupported_public_key"))?;
+    PublicKey::new(modulus, BoxedUint::from(65537u32))
         .map_err(|_| Rejected("unsupported_public_key"))
+}
+
+fn verify_header_signature(key: &PublicKey, header: &[u8; PAGE]) -> Result<()> {
+    key.pss_verify::<Sha256>(&header[512..], &header[..512])
+        .map_err(|_| Rejected("header_signature"))
 }
 
 /// Verify RSA-PSS before interpreting any header-controlled field or offset.
@@ -202,13 +209,7 @@ pub fn authenticate_header(
     expected_filename: &str,
     expected_size: u64,
 ) -> Result<AuthenticatedLayout> {
-    let key = production_key(KEY)?;
-    key.verify(
-        Pss::new_with_salt::<Sha256>(32),
-        &hash(&header[512..]),
-        &header[..512],
-    )
-    .map_err(|_| Rejected("header_signature"))?;
+    verify_header_signature(&production_key(KEY)?, header)?;
     layout_from_verified_header(header, expected_filename, expected_size)
 }
 
@@ -875,6 +876,24 @@ mod tests {
             authenticate_header(&header, FILENAME, 123)
                 .unwrap_err()
                 .code(),
+            "header_signature"
+        );
+    }
+    #[test]
+    #[ignore = "manual synthetic 4096-bit key generation; no game or account"]
+    fn accepts_signed_header_and_rejects_changed_bytes() {
+        use rand::rngs::SysRng;
+
+        let key = rsa::PrivateKey::new(&mut SysRng, 4096).unwrap();
+        let mut header = [0x5a; PAGE];
+        let signature = key.pss_sign::<Sha256>(&header[512..]).unwrap();
+        header[..512].copy_from_slice(&signature);
+
+        let public_key = key.to_public_key();
+        verify_header_signature(&public_key, &header).unwrap();
+        header[512] ^= 1;
+        assert_eq!(
+            verify_header_signature(&public_key, &header).unwrap_err().code(),
             "header_signature"
         );
     }

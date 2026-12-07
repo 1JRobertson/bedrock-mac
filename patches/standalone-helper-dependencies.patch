@@ -1,6 +1,8 @@
+diff --git a/crates/xodus-cli/Cargo.toml b/crates/xodus-cli/Cargo.toml
+index 5161b75..54a3cf7 100644
 --- a/crates/xodus-cli/Cargo.toml
 +++ b/crates/xodus-cli/Cargo.toml
-@@ -4,11 +4,17 @@
+@@ -4,11 +4,17 @@ version = "0.1.0"
  edition = "2024"
  default-run = "xodus-cli"
  
@@ -13,18 +15,293 @@
  xodus = { path = "../xodus" }
  xodus-service = { path = "../xodus-service" }
  msixvc = { path = "../msixvc" }
-+rsa = { version = "=0.9.10", features = ["sha2"] }
 -eappx = { git = "https://github.com/tuxuser/eappx-rs" }
++rsa = { version = "=0.10.0" }
 +eappx = { git = "https://github.com/tuxuser/eappx-rs", optional = true }
  base64 = { workspace = true }
  tokio = { workspace = true }
  reqwest = { workspace = true }
-@@ -32,6 +38,8 @@
+@@ -31,7 +37,12 @@ rustix = "1.1.4"
+ ctrlc = "3.5.2"
  nix = "0.31.3"
  
++[dev-dependencies]
++rand = "0.10.2"
++
  [features]
 +default = ["legacy-eappx"]
 +legacy-eappx = ["dep:eappx"]
  tokio_console = ["dep:console-subscriber"]
  
  [target.'cfg(target_os = "macos")'.dependencies]
+diff --git a/crates/xodus/Cargo.toml b/crates/xodus/Cargo.toml
+index fa1033c..5979e15 100644
+--- a/crates/xodus/Cargo.toml
++++ b/crates/xodus/Cargo.toml
+@@ -20,10 +20,10 @@ rand = "0.10.2"
+ aes = "0.9.2"
+ keyring-core = { version = "1.0.0", features = ["sample"] }
+ zerocopy = { version = "0.8.56", features = ["derive"] }
+-bergshamra-c14n = "0.8.0"
++bergshamra-c14n = "0.12.2"
+ hmac = "0.13.0"
+-bergshamra = "0.8.0"
+-rsa = { version = "0.9.10", features = ["serde", "sha2"] }
++bergshamra = "0.12.2"
++rsa = "0.10.0"
+ sha2 = "0.11.0"
+ cbc = "0.2.1"
+ url = "2.5.8"
+@@ -31,9 +31,7 @@ aes-keywrap = "0.9.0"
+ num_enum = "0.7.6"
+ prost = "0.14.4"
+ globset = "0.4.20"
+-num-bigint-dig = "0.9.1"
+-num-integer = "0.1.47"
+-kryptering = "0.5.0"
++kryptering = "0.7.1"
+ 
+ [target.'cfg(not(target_os = "linux"))'.dependencies]
+ smbios-lib = "0.9.4"
+@@ -45,8 +43,7 @@ dbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-ope
+ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"]}
+ 
+ [dev-dependencies]
+-rsa = "0.9.10"
+-bergshamra = "0.8.0"
++bergshamra = "0.12.2"
+ ed25519-dalek = "3.0.0"
+ 
+ [build-dependencies]
+diff --git a/crates/xodus/src/api/live/mod.rs b/crates/xodus/src/api/live/mod.rs
+index 803c70d..e0920b6 100644
+--- a/crates/xodus/src/api/live/mod.rs
++++ b/crates/xodus/src/api/live/mod.rs
+@@ -34,7 +34,7 @@ pub async fn login_device_credential(
+ pub async fn authenticate_device(
+     client: &reqwest::Client,
+     username: String,
+-    private_key: rsa::RsaPrivateKey,
++    private_key: rsa::PrivateKey,
+ ) -> Result<soap::Envelope, rst::RSTError> {
+     let request = rst::RSTRequestBuilder::new()
+         .username(soap::UsernameToken::devicetoken(username))
+@@ -168,3 +168,35 @@ mod test {
+         println!("{}", ms_device_token);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use rand::rngs::SysRng;
++    use rsa::pkcs8::EncodePublicKey;
++
++    #[test]
++    fn signs_device_soap_request_with_rsa_sha256() {
++        let private_key = rsa::PrivateKey::new(&mut SysRng, 2048).unwrap();
++        let public_key = private_key.to_public_key().to_public_key_der().unwrap();
++        let request = rst::RSTRequestBuilder::new()
++            .username(soap::UsernameToken::devicetoken("synthetic-device".into()))
++            .signature(rst::RSTSignature::Rsa(Box::new(private_key)))
++            .scope_policy("http://Passport.NET/tb", None)
++            .build()
++            .unwrap();
++
++        let key = bergshamra::KeyData::from_spki_der(
++            kryptering::KeyAlgorithm::Rsa,
++            public_key.as_bytes(),
++        )
++        .unwrap();
++        let mut keys = bergshamra::KeysManager::new();
++        keys.add_key(bergshamra::Key::new(key, bergshamra::KeyUsage::Verify));
++        let context = bergshamra::DsigContext::new(keys).with_strict_verification(false);
++        assert!(matches!(
++            bergshamra::verify(&context, &request.signed_xml).unwrap(),
++            bergshamra::VerifyResult::Valid { .. }
++        ));
++    }
++}
+diff --git a/crates/xodus/src/api/live/rst/signature.rs b/crates/xodus/src/api/live/rst/signature.rs
+index 47b6248..ef35507 100644
+--- a/crates/xodus/src/api/live/rst/signature.rs
++++ b/crates/xodus/src/api/live/rst/signature.rs
+@@ -4,7 +4,7 @@ use crate::api::live::utils;
+ use crate::models::soap::{self, XML_SIGNATURE_METHOD_HMAC, XML_SIGNATURE_METHOD_RSA};
+ 
+ pub enum RSTSignature<'a> {
+-    Rsa(Box<rsa::RsaPrivateKey>),
++    Rsa(Box<rsa::PrivateKey>),
+     Hmac {
+         clep_secret: &'a [u8],
+         /// Used only if TPMInfo public key was sent.
+diff --git a/crates/xodus/src/api/live/utils.rs b/crates/xodus/src/api/live/utils.rs
+index e10b9dd..add57ad 100644
+--- a/crates/xodus/src/api/live/utils.rs
++++ b/crates/xodus/src/api/live/utils.rs
+@@ -5,7 +5,7 @@ use aes::cipher::block_padding::Pkcs7;
+ use aes::cipher::{BlockModeDecrypt, KeyIvInit};
+ use base64::prelude::*;
+ use hmac::{Hmac, KeyInit, Mac};
+-use rsa::rand_core::{OsRng, RngCore};
++use rand::{TryRng, rngs::SysRng};
+ use sha2::Sha256;
+ use zerocopy::IntoBytes;
+ 
+@@ -68,7 +68,7 @@ pub fn generate_shared_key(
+ 
+ pub fn generate_nonce() -> [u8; 32] {
+     let mut nonce = [0u8; 32];
+-    _ = OsRng.try_fill_bytes(&mut nonce);
++    _ = SysRng.try_fill_bytes(&mut nonce);
+     nonce
+ }
+ 
+diff --git a/crates/xodus/src/licensing/splicense.rs b/crates/xodus/src/licensing/splicense.rs
+index 45852b8..b0ca1ee 100644
+--- a/crates/xodus/src/licensing/splicense.rs
++++ b/crates/xodus/src/licensing/splicense.rs
+@@ -468,6 +468,37 @@ mod tests {
+     use super::*;
+     use std::io::Cursor;
+ 
++    #[test]
++    fn imports_device_rsa2_key_for_signing() {
++        use rand::rngs::SysRng;
++        use rsa::{Error, PrivateKey, traits::{PrivateKeyParts, PublicKeyParts}};
++
++        let source = PrivateKey::new(&mut SysRng, 2048).unwrap();
++        let e = source.e_bytes();
++        let n = source.n_bytes();
++        let prime_bytes = |prime: &rsa::BoxedUint| prime.to_be_bytes();
++        let p = prime_bytes(source.primes()[0].as_ref());
++        let q = prime_bytes(source.primes()[1].as_ref());
++        let mut blob = [0; 544];
++        blob[..4].copy_from_slice(b"RSA2");
++        blob[4..8].copy_from_slice(&2048u32.to_le_bytes());
++        let mut offset = 24;
++        for (index, bytes) in [&e, &n, &p, &q].into_iter().enumerate() {
++            let field = 8 + 4 * index;
++            blob[field..field + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
++            blob[offset..offset + bytes.len()].copy_from_slice(bytes);
++            offset += bytes.len();
++        }
++        let key = super::super::utils::parse_bcrypt_rsa_private(&BCryptRsaBlock(blob)).unwrap();
++        assert_eq!(key.to_public_key(), source.to_public_key());
++
++        blob[24 + e.len()] ^= 1;
++        assert!(matches!(
++            super::super::utils::parse_bcrypt_rsa_private(&BCryptRsaBlock(blob)),
++            Err(Error::InvalidModulus)
++        ));
++    }
++
+     fn make_test_header() -> Vec<u8> {
+         let mut buf = Vec::new();
+         buf.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // 4-byte header
+diff --git a/crates/xodus/src/licensing/utils.rs b/crates/xodus/src/licensing/utils.rs
+index b4ed74c..7f75813 100644
+--- a/crates/xodus/src/licensing/utils.rs
++++ b/crates/xodus/src/licensing/utils.rs
+@@ -1,7 +1,5 @@
+-use num_bigint_dig::{BigUint as NbBigUint, ModInverse};
+-use num_integer::Integer;
+ use rand::distr::{Alphanumeric, SampleString};
+-use rsa::{BigUint as RsaBigUint, RsaPrivateKey};
++use rsa::{BoxedUint, Error, PrivateKey, traits::PublicKeyParts};
+ 
+ use crate::licensing::splicense::BCryptRsaBlock;
+ 
+@@ -13,63 +11,43 @@ pub fn generate_string(length: usize) -> String {
+     Alphanumeric.sample_string(&mut rand::rng(), length)
+ }
+ 
+-pub fn parse_bcrypt_rsa_private(blob: &BCryptRsaBlock) -> rsa::errors::Result<RsaPrivateKey> {
+-    let u32_at = |o: usize| u32::from_le_bytes(blob[o..o + 4].try_into().unwrap()) as usize;
+-
++pub fn parse_bcrypt_rsa_private(blob: &BCryptRsaBlock) -> rsa::Result<PrivateKey> {
++    let u32_at = |offset| u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap());
+     let magic = u32_at(0);
+-    let cb_pub_exp = u32_at(8);
+-    let cb_mod = u32_at(12);
+-    let cb_p1 = u32_at(16);
+-    let cb_p2 = u32_at(20);
+-
+-    const RSAPRIVATE_MAGIC: usize = 0x3241_5352; // "RSA2"
+-    const RSAFULLPRIVATE_MAGIC: usize = 0x3341_5352; // "RSA3"
+-
+-    let mut off = 24;
+-    // take returns both the parsed BigUint (for arithmetic) and a Vec<u8> copy of the raw bytes
+-    let mut take = |n: usize| {
+-        let s = &blob[off..off + n];
+-        off += n;
+-        (NbBigUint::from_bytes_be(s), s.to_vec())
++    let cb_pub_exp = u32_at(8) as usize;
++    let cb_mod = u32_at(12) as usize;
++    let cb_p1 = u32_at(16) as usize;
++    let cb_p2 = u32_at(20) as usize;
++
++    const RSAPRIVATE_MAGIC: u32 = 0x3241_5352; // "RSA2"
++    const RSAFULLPRIVATE_MAGIC: u32 = 0x3341_5352; // "RSA3"
++
++    let mut remaining = &blob[24..];
++    let mut take = |length: usize| {
++        let (bytes, rest) = remaining
++            .split_at_checked(length)
++            .ok_or(Error::InvalidArguments)?;
++        remaining = rest;
++        BoxedUint::from_be_slice(bytes, (bytes.len() * 8) as u32).map_err(Error::from)
+     };
+ 
+-    // use nb_* names for internal arithmetic BigUints and store raw bytes for conversion back
+-    let (e_nb, e_bytes) = take(cb_pub_exp);
+-    let (_n_nb, n_bytes) = take(cb_mod);
+-    let (p_nb, p_bytes) = take(cb_p1);
+-    let (q_nb, q_bytes) = take(cb_p2);
+-
+-    // convert nb BigUints back to rsa::BigUint for API using original bytes
+-    let n_rsa = RsaBigUint::from_bytes_be(&n_bytes);
+-    let e_rsa = RsaBigUint::from_bytes_be(&e_bytes);
+-    let p_rsa = RsaBigUint::from_bytes_be(&p_bytes);
+-    let q_rsa = RsaBigUint::from_bytes_be(&q_bytes);
++    let e = take(cb_pub_exp)?;
++    let n = take(cb_mod)?;
++    let p = take(cb_p1)?;
++    let q = take(cb_p2)?;
+ 
+     match magic {
+         RSAFULLPRIVATE_MAGIC => {
+-            tracing::trace!("Got RSA Full Private");
+-            // read d after p and q
+-            let (_d_nb, d_bytes) = take(cb_mod);
+-            let d_rsa = RsaBigUint::from_bytes_be(&d_bytes);
+-
+-            RsaPrivateKey::from_components(n_rsa, e_rsa, d_rsa, vec![p_rsa, q_rsa])
++            let d = take(cb_mod)?;
++            PrivateKey::from_components(n, e, d, vec![p, q])
+         }
+         RSAPRIVATE_MAGIC => {
+-            tracing::trace!("Got RSA Private");
+-            // No d in the blob — recompute it.
+-            let one = NbBigUint::from(1u32);
+-            let p1 = &p_nb - &one;
+-            let p2 = &q_nb - &one;
+-            let lambda = p1.lcm(&p2);
+-            let d_nb = e_nb.clone().mod_inverse(&lambda).expect("e not invertible");
+-            let d_rsa = RsaBigUint::from_bytes_be(
+-                &d_nb
+-                    .to_biguint()
+-                    .expect("inverse should be positive")
+-                    .to_bytes_be(),
+-            );
+-            RsaPrivateKey::from_components(n_rsa, e_rsa, d_rsa, vec![p_rsa, q_rsa])
++            let key = PrivateKey::from_p_q(p, q, e)?;
++            if key.n().as_ref() != &n {
++                return Err(Error::InvalidModulus);
++            }
++            Ok(key)
+         }
+-        _ => panic!("not an RSA private blob"),
++        _ => Err(Error::InvalidArguments),
+     }
+ }
