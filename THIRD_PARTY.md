@@ -42,8 +42,8 @@ pinned `security-framework` 3.7.0 crate for Keychain updates that do not reread
 secrets. The patch retains GPLv3; security-framework retains its MIT/Apache-2.0
 licensing.
 
-`client/standalone-xvd.rs` is original GPLv3 verification code using the already pinned
-`rsa` 0.9.10 crate (MIT/Apache-2.0) with its SHA-256 feature. The build includes
+`client/standalone-xvd.rs` is original GPLv3 verification code using the pinned
+`rsa` 0.10.0 crate (MIT/Apache-2.0) for RSA-PSS with SHA-256. The build includes
 only the 539-byte production verification public key documented in
 [LICENSES/XVD-PUBLIC-KEY-PROVENANCE.txt](LICENSES/XVD-PUBLIC-KEY-PROVENANCE.txt).
 This mathematical public key grants no Microsoft software or game license.
